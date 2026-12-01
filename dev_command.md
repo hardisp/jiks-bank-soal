@@ -93,7 +93,7 @@ docker compose \
 docker compose \
   --env-file deployment/.env \
   -f deployment/compose.yaml \
-  exec --user 1000:1000 backend \
+  exec --user 1000:33 backend \
   php artisan make:policy UserPolicy --model=User
 ```
 
@@ -151,4 +151,8 @@ docker compose \
   -f deployment/compose.yaml \
   exec --user 1000:33 backend \
   php artisan install:api
+```
+
+```sh
+psql -U bank_soal_app -d bank_soal
 ```
