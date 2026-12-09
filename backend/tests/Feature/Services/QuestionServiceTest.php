@@ -12,6 +12,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use App\Models\Exercise;
 use App\Models\ExerciseQuestion;
 use App\Models\QuestionChangeLog;
+use RuntimeException;
 use Tests\TestCase;
 
 class QuestionServiceTest extends TestCase
@@ -598,5 +599,255 @@ class QuestionServiceTest extends TestCase
         ]);
 
         $this->assertDatabaseCount('question_change_logs', 0);
+    }
+
+    public function test_it_deletes_unused_question_without_audit_log(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->service->delete($question, $this->actor);
+
+        $this->assertSoftDeleted('questions', [
+            'id' => $question->id,
+        ]);
+
+        $this->assertDatabaseCount('question_change_logs', 0);
+    }
+
+    public function test_it_audits_deletion_of_used_question(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->attachQuestionToExercise($question);
+
+        $this->service->delete($question, $this->actor);
+
+        $this->assertSoftDeleted('questions', [
+            'id' => $question->id,
+        ]);
+
+        $this->assertDatabaseHas('question_change_logs', [
+            'question_id' => $question->id,
+            'changed_by' => $this->actor->id,
+            'action' => 'deleted',
+            'entity_type' => 'question',
+            'old_values->content' => 'Pertanyaan',
+        ]);
+    }
+
+    public function test_it_restores_used_question_and_preserves_exercise_snapshot(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $exerciseQuestion = $this->attachQuestionToExercise($question);
+
+        $snapshot = [
+            'content' => 'Snapshot pertanyaan lama',
+            'type' => 'multiple_choice',
+        ];
+
+        $exerciseQuestion->update([
+            'question_snapshot' => $snapshot,
+        ]);
+
+        $this->service->delete($question, $this->actor);
+
+        $restored = $this->service->restore($question, $this->actor);
+
+        $this->assertDatabaseHas('questions', [
+            'id' => $question->id,
+            'deleted_at' => null,
+        ]);
+
+        $this->assertSame($question->id, $restored->id);
+
+        $this->assertDatabaseHas('question_change_logs', [
+            'question_id' => $question->id,
+            'changed_by' => $this->actor->id,
+            'action' => 'restored',
+            'entity_type' => 'question',
+            'new_values->content' => 'Pertanyaan',
+        ]);
+
+        $this->assertDatabaseHas('exercise_questions', [
+            'id' => $exerciseQuestion->id,
+            'question_id' => $question->id,
+            'question_snapshot' => json_encode($snapshot),
+        ]);
+    }
+
+    public function test_it_rejects_restoring_question_with_inactive_topic(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->service->delete($question, $this->actor);
+
+        $this->topic->update([
+            'is_active' => false,
+        ]);
+
+        $this->expectException(BusinessRuleException::class);
+
+        $this->service->restore($question, $this->actor);
+    }
+    public function test_it_rolls_back_question_deletion_when_audit_creation_fails(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'medium',
+            'points' => 10,
+            'status' => 'draft',
+            'options' => [
+                ['content' => 'Pilihan A', 'is_correct' => true],
+                ['content' => 'Pilihan B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->attachQuestionToExercise($question);
+
+        QuestionChangeLog::creating(function () {
+            throw new RuntimeException('Audit creation failed.');
+        });
+
+        try {
+            $this->service->delete($question, $this->actor);
+            $this->fail('Expected audit creation to fail.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Audit creation failed.', $exception->getMessage());
+        }
+
+        $this->assertDatabaseHas('questions', [
+            'id' => $question->id,
+            'deleted_at' => null,
+        ]);
+
+        $this->assertDatabaseCount('question_change_logs', 0);
+    }
+
+    public function test_it_rolls_back_question_restoration_when_audit_creation_fails(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'medium',
+            'points' => 10,
+            'status' => 'draft',
+            'options' => [
+                ['content' => 'Pilihan A', 'is_correct' => true],
+                ['content' => 'Pilihan B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->attachQuestionToExercise($question);
+
+        // Create the deletion audit before testing restoration rollback.
+        $this->service->delete($question, $this->actor);
+
+        $auditCount = QuestionChangeLog::query()->count();
+
+        QuestionChangeLog::creating(function () {
+            throw new RuntimeException('Audit creation failed.');
+        });
+
+        try {
+            $this->service->restore($question, $this->actor);
+            $this->fail('Expected audit creation to fail.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Audit creation failed.', $exception->getMessage());
+        }
+
+        $this->assertSoftDeleted('questions', [
+            'id' => $question->id,
+        ]);
+
+        $this->assertDatabaseCount('question_change_logs', $auditCount);
+    }
+
+    public function test_it_does_not_update_a_deleted_question(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'medium',
+            'points' => 10,
+            'status' => 'draft',
+            'options' => [
+                ['content' => 'Pilihan A', 'is_correct' => true],
+                ['content' => 'Pilihan B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->service->delete($question, $this->actor);
+
+        $this->expectException(
+            \Illuminate\Database\Eloquent\ModelNotFoundException::class
+        );
+
+        $this->service->update(
+            $question,
+            ['content' => 'Konten baru'],
+            $this->actor,
+        );
+    }
+
+    public function test_it_rejects_restoring_an_active_question(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'medium',
+            'points' => 10,
+            'status' => 'draft',
+            'options' => [
+                ['content' => 'Pilihan A', 'is_correct' => true],
+                ['content' => 'Pilihan B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->expectException(BusinessRuleException::class);
+        $this->expectExceptionMessage('Question is not deleted.');
+
+        $this->service->restore($question, $this->actor);
     }
 }

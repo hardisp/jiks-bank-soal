@@ -770,4 +770,175 @@ class QuestionService
             );
         }
     }
+
+    public function delete(Question $question, User $actor): void
+    {
+        DB::transaction(function () use ($question, $actor) {
+            $question = Question::query()
+                ->whereKey($question->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $shouldAudit = ExerciseQuestion::withTrashed()
+                ->where('question_id', $question->id)
+                ->exists();
+
+            $oldValues = $this->questionAuditValues($question);
+
+            $question->delete();
+
+            if ($shouldAudit) {
+                $this->recordQuestionChange(
+                    question: $question,
+                    actor: $actor,
+                    action: 'deleted',
+                    entityType: 'question',
+                    entityId: $question->id,
+                    oldValues: $oldValues,
+                );
+            }
+        }, 3);
+    }
+
+    public function restore(Question $question, User $actor): Question
+    {
+        return DB::transaction(function () use ($question, $actor) {
+            $question = Question::withTrashed()
+                ->whereKey($question->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (! $question->trashed()) {
+                throw new BusinessRuleException(
+                    'Question is not deleted.'
+                );
+            }
+
+            $topic = Topic::query()
+                ->whereKey($question->topic_id)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $topic || ! $topic->is_active) {
+                throw new BusinessRuleException(
+                    'Question must belong to an active topic.'
+                );
+            }
+
+            $this->ensureAllowedValue(
+                $question->type,
+                self::TYPES,
+                'question type'
+            );
+
+            $this->ensureAllowedValue(
+                $question->difficulty,
+                self::DIFFICULTIES,
+                'question difficulty'
+            );
+
+            $this->ensureAllowedValue(
+                $question->status,
+                self::STATUSES,
+                'question status'
+            );
+
+            if (
+                ! is_string($question->content)
+                || trim($question->content) === ''
+                || ! is_numeric($question->points)
+                || (float) $question->points <= 0
+            ) {
+                throw new BusinessRuleException(
+                    'Question configuration is invalid.'
+                );
+            }
+
+            $collections = [
+                'options' => $question->options()
+                    ->get()
+                    ->map(fn($item) => [
+                        'content' => $item->content,
+                        'is_correct' => $item->is_correct,
+                        'position' => $item->position,
+                    ])->all(),
+
+                'answers' => $question->answers()
+                    ->get()
+                    ->map(fn($item) => [
+                        'answer' => $item->answer,
+                        'is_case_sensitive' => $item->is_case_sensitive,
+                    ])->all(),
+
+                'hints' => $question->hints()
+                    ->get()
+                    ->map(fn($item) => [
+                        'content' => $item->content,
+                        'is_active' => $item->is_active,
+                        'position' => $item->position,
+                    ])->all(),
+
+                'rubrics' => $question->rubrics()
+                    ->get()
+                    ->map(fn($item) => [
+                        'description' => $item->description,
+                        'points' => $item->points,
+                        'position' => $item->position,
+                    ])->all(),
+            ];
+
+            $this->validateCollectionCompatibility(
+                $question->type,
+                $collections
+            );
+
+            $collections['options'] = $this->normalizeOptions(
+                $question->type,
+                $collections['options']
+            );
+
+            $collections['answers'] = $this->normalizeAnswers(
+                $collections['answers']
+            );
+
+            $collections['hints'] = $this->normalizeHints(
+                $collections['hints']
+            );
+
+            $collections['rubrics'] = $this->normalizeRubrics(
+                $collections['rubrics']
+            );
+
+            if ($question->status === 'published') {
+                $this->validatePublishConfiguration(
+                    $question->type,
+                    $collections
+                );
+            }
+
+            $shouldAudit = ExerciseQuestion::withTrashed()
+                ->where('question_id', $question->id)
+                ->exists();
+
+            $question->restore();
+
+            if ($shouldAudit) {
+                $this->recordQuestionChange(
+                    question: $question,
+                    actor: $actor,
+                    action: 'restored',
+                    entityType: 'question',
+                    entityId: $question->id,
+                    newValues: $this->questionAuditValues($question),
+                );
+            }
+
+            return $question->refresh()->load([
+                'options',
+                'answers',
+                'hints',
+                'rubrics',
+            ]);
+        }, 3);
+    }
 }
