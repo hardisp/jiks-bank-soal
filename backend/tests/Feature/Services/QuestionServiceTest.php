@@ -9,6 +9,9 @@ use App\Models\Topic;
 use App\Models\User;
 use App\Services\Question\QuestionService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use App\Models\Exercise;
+use App\Models\ExerciseQuestion;
+use App\Models\QuestionChangeLog;
 use Tests\TestCase;
 
 class QuestionServiceTest extends TestCase
@@ -46,6 +49,28 @@ class QuestionServiceTest extends TestCase
 
         $this->service = app(QuestionService::class);
     }
+
+    private function attachQuestionToExercise(Question $question): ExerciseQuestion
+    {
+        $exercise = Exercise::create([
+            'created_by' => $this->actor->id,
+            'mode' => 'practice',
+            'purpose' => 'practice',
+            'title' => 'Test Exercise',
+            'status' => 'draft',
+        ]);
+
+        return ExerciseQuestion::create([
+            'exercise_id' => $exercise->id,
+            'question_id' => $question->id,
+            'question_snapshot' => [],
+            'points' => 1,
+            'position' => 0,
+            'hints_enabled' => false,
+        ]);
+    }
+
+
 
     public function test_it_creates_draft_question_without_answer_configuration(): void
     {
@@ -260,7 +285,7 @@ class QuestionServiceTest extends TestCase
 
         $updated = $this->service->update($question, [
             'content' => 'Pertanyaan baru',
-        ]);
+        ], $this->actor);
 
         $this->assertSame('Pertanyaan baru', $updated->content);
         $this->assertSame('multiple_choice', $updated->type);
@@ -287,7 +312,7 @@ class QuestionServiceTest extends TestCase
 
         $updated = $this->service->update($question, [
             'content' => 'Pertanyaan diperbarui',
-        ]);
+        ], $this->actor);
 
         $this->assertCount(2, $updated->options);
         $this->assertCount(1, $updated->hints);
@@ -317,7 +342,7 @@ class QuestionServiceTest extends TestCase
                 ['content' => 'C', 'is_correct' => true],
                 ['content' => 'D', 'is_correct' => false],
             ],
-        ]);
+        ], $this->actor);
 
         $this->assertCount(2, $updated->options);
         $this->assertSame('C', $updated->options[0]->content);
@@ -351,7 +376,7 @@ class QuestionServiceTest extends TestCase
         try {
             $this->service->update($question, [
                 'status' => 'published',
-            ]);
+            ], $this->actor);
 
             $this->fail('Expected BusinessRuleException was not thrown.');
         } catch (BusinessRuleException) {
@@ -379,7 +404,7 @@ class QuestionServiceTest extends TestCase
 
         $this->service->update($question, [
             'type' => 'short_answer',
-        ]);
+        ], $this->actor);
     }
 
     public function test_it_can_clear_child_collection_on_draft_question(): void
@@ -397,12 +422,181 @@ class QuestionServiceTest extends TestCase
 
         $updated = $this->service->update($question, [
             'options' => [],
-        ]);
+        ], $this->actor);
 
         $this->assertCount(0, $updated->options);
         $this->assertSame(
             2,
             $question->options()->withTrashed()->count()
         );
+    }
+    public function test_it_does_not_create_change_logs_for_unused_question(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan lama',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->service->update($question, [
+            'content' => 'Pertanyaan baru',
+        ], $this->actor);
+
+        $this->assertDatabaseCount('question_change_logs', 0);
+    }
+
+    public function test_it_creates_audit_log_when_updating_used_question(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan lama',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->attachQuestionToExercise($question);
+
+        $this->service->update($question, [
+            'content' => 'Pertanyaan baru',
+        ], $this->actor);
+
+        $this->assertDatabaseHas('question_change_logs', [
+            'question_id' => $question->id,
+            'changed_by' => $this->actor->id,
+            'action' => 'updated',
+            'entity_type' => 'question',
+            'old_values->content' => 'Pertanyaan lama',
+            'new_values->content' => 'Pertanyaan baru',
+        ]);
+    }
+
+    public function test_it_creates_audit_log_when_updating_question_used_in_soft_deleted_exercise_question(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan lama',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $exerciseQuestion = $this->attachQuestionToExercise($question);
+
+        $exerciseQuestion->delete();
+
+        $this->service->update($question, [
+            'content' => 'Pertanyaan baru',
+        ], $this->actor);
+
+        $this->assertDatabaseHas('question_change_logs', [
+            'question_id' => $question->id,
+            'changed_by' => $this->actor->id,
+            'action' => 'updated',
+            'entity_type' => 'question',
+            'old_values->content' => 'Pertanyaan lama',
+            'new_values->content' => 'Pertanyaan baru',
+        ]);
+    }
+    public function test_it_audits_option_replacement_for_used_question(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->attachQuestionToExercise($question);
+
+        $oldOptionIds = $question->options->pluck('id');
+
+        $this->service->update($question, [
+            'options' => [
+                ['content' => 'C', 'is_correct' => true],
+                ['content' => 'D', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->assertDatabaseCount('question_change_logs', 4);
+
+        foreach ($oldOptionIds as $id) {
+            $this->assertDatabaseHas('question_change_logs', [
+                'question_id' => $question->id,
+                'action' => 'deleted',
+                'entity_type' => 'question_option',
+                'entity_id' => $id,
+            ]);
+        }
+
+        $this->assertDatabaseHas('question_change_logs', [
+            'question_id' => $question->id,
+            'action' => 'created',
+            'entity_type' => 'question_option',
+            'new_values->content' => 'C',
+        ]);
+
+        $this->assertDatabaseHas('question_change_logs', [
+            'question_id' => $question->id,
+            'action' => 'created',
+            'entity_type' => 'question_option',
+            'new_values->content' => 'D',
+        ]);
+    }
+    public function test_it_rolls_back_question_update_when_audit_log_creation_fails(): void
+    {
+        $question = $this->service->create([
+            'topic_id' => $this->topic->id,
+            'type' => 'multiple_choice',
+            'content' => 'Pertanyaan lama',
+            'difficulty' => 'easy',
+            'options' => [
+                ['content' => 'A', 'is_correct' => true],
+                ['content' => 'B', 'is_correct' => false],
+            ],
+        ], $this->actor);
+
+        $this->attachQuestionToExercise($question);
+
+        QuestionChangeLog::creating(function () {
+            throw new \RuntimeException('Simulated audit failure.');
+        });
+
+        try {
+            $this->service->update($question, [
+                'content' => 'Pertanyaan baru',
+            ], $this->actor);
+
+            $this->fail('Expected audit failure was not thrown.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame(
+                'Simulated audit failure.',
+                $exception->getMessage()
+            );
+        } finally {
+            QuestionChangeLog::flushEventListeners();
+        }
+
+        $this->assertDatabaseHas('questions', [
+            'id' => $question->id,
+            'content' => 'Pertanyaan lama',
+        ]);
+
+        $this->assertDatabaseCount('question_change_logs', 0);
     }
 }

@@ -8,6 +8,8 @@ use App\Models\Topic;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Arr;
+use App\Models\ExerciseQuestion;
+use App\Models\QuestionChangeLog;
 
 class QuestionService
 {
@@ -136,14 +138,94 @@ class QuestionService
         }
     }
 
-
-    public function update(Question $question, array $data): Question
+    private function questionAuditValues(Question $question): array
     {
-        return DB::transaction(function () use ($question, $data) {
+        $fields = [
+            'topic_id',
+            'type',
+            'content',
+            'explanation',
+            'difficulty',
+            'points',
+            'status',
+        ];
+
+        return array_intersect_key(
+            $question->getAttributes(),
+            array_flip($fields)
+        );
+    }
+
+    private function childAuditValues(string $collection, $item): array
+    {
+        $fields = match ($collection) {
+            'options' => [
+                'content',
+                'is_correct',
+                'position',
+            ],
+            'answers' => [
+                'answer',
+                'is_case_sensitive',
+            ],
+            'hints' => [
+                'content',
+                'is_active',
+                'position',
+            ],
+            'rubrics' => [
+                'description',
+                'points',
+                'position',
+            ],
+            default => throw new BusinessRuleException(
+                'Unsupported question child collection.'
+            ),
+        };
+
+        return array_intersect_key(
+            $item->getAttributes(),
+            array_flip($fields)
+        );
+    }
+
+    private function recordQuestionChange(
+        Question $question,
+        User $actor,
+        string $action,
+        string $entityType,
+        ?int $entityId,
+        ?array $oldValues = null,
+        ?array $newValues = null,
+    ): void {
+        QuestionChangeLog::query()->create([
+            'question_id' => $question->id,
+            'changed_by' => $actor->id,
+            'action' => $action,
+            'entity_type' => $entityType,
+            'entity_id' => $entityId,
+            'old_values' => $oldValues,
+            'new_values' => $newValues,
+        ]);
+    }
+
+
+    public function update(
+        Question $question,
+        array $data,
+        User $actor
+    ): Question {
+        return DB::transaction(function () use ($question, $data, $actor) {
             $question = Question::query()
                 ->whereKey($question->id)
                 ->lockForUpdate()
                 ->firstOrFail();
+
+            $shouldAudit = ExerciseQuestion::withTrashed()
+                ->where('question_id', $question->id)
+                ->exists();
+
+            $oldQuestionValues = $this->questionAuditValues($question);
 
             $allowedKeys = [
                 'topic_id',
@@ -239,38 +321,74 @@ class QuestionService
                 );
             }
 
+            $oldChildRecords = [
+                'options' => $question->options()->get(),
+                'answers' => $question->answers()->get(),
+                'hints' => $question->hints()->get(),
+                'rubrics' => $question->rubrics()->get(),
+            ];
+
             $currentCollections = [
-                'options' => $question->options()
-                    ->get()
+                'options' => $oldChildRecords['options']
                     ->map(fn($item) => [
                         'content' => $item->content,
                         'is_correct' => $item->is_correct,
                         'position' => $item->position,
                     ])->all(),
 
-                'answers' => $question->answers()
-                    ->get()
+                'answers' => $oldChildRecords['answers']
                     ->map(fn($item) => [
                         'answer' => $item->answer,
                         'is_case_sensitive' => $item->is_case_sensitive,
                     ])->all(),
 
-                'hints' => $question->hints()
-                    ->get()
+                'hints' => $oldChildRecords['hints']
                     ->map(fn($item) => [
                         'content' => $item->content,
                         'is_active' => $item->is_active,
                         'position' => $item->position,
                     ])->all(),
 
-                'rubrics' => $question->rubrics()
-                    ->get()
+                'rubrics' => $oldChildRecords['rubrics']
                     ->map(fn($item) => [
                         'description' => $item->description,
                         'points' => $item->points,
                         'position' => $item->position,
                     ])->all(),
             ];
+
+            // $currentCollections = [
+            //     'options' => $question->options()
+            //         ->get()
+            //         ->map(fn($item) => [
+            //             'content' => $item->content,
+            //             'is_correct' => $item->is_correct,
+            //             'position' => $item->position,
+            //         ])->all(),
+
+            //     'answers' => $question->answers()
+            //         ->get()
+            //         ->map(fn($item) => [
+            //             'answer' => $item->answer,
+            //             'is_case_sensitive' => $item->is_case_sensitive,
+            //         ])->all(),
+
+            //     'hints' => $question->hints()
+            //         ->get()
+            //         ->map(fn($item) => [
+            //             'content' => $item->content,
+            //             'is_active' => $item->is_active,
+            //             'position' => $item->position,
+            //         ])->all(),
+
+            //     'rubrics' => $question->rubrics()
+            //         ->get()
+            //         ->map(fn($item) => [
+            //             'description' => $item->description,
+            //             'points' => $item->points,
+            //             'position' => $item->position,
+            //         ])->all(),
+            // ];
 
             $collections = [];
 
@@ -309,15 +427,14 @@ class QuestionService
                 );
             }
 
-            $question->update([
-                'topic_id' => $topic->id,
-                'type' => $attributes['type'],
-                'content' => trim($attributes['content']),
-                'explanation' => $attributes['explanation'],
-                'difficulty' => $attributes['difficulty'],
-                'points' => $attributes['points'],
-                'status' => $attributes['status'],
-            ]);
+            $question->update($attributes);
+
+            $entityTypes = [
+                'options' => 'question_option',
+                'answers' => 'question_answer',
+                'hints' => 'question_hint',
+                'rubrics' => 'question_rubric',
+            ];
 
             foreach (['options', 'answers', 'hints', 'rubrics'] as $key) {
                 if (! array_key_exists($key, $data)) {
@@ -325,13 +442,54 @@ class QuestionService
                 }
 
                 $relation = $question->{$key}();
+                $entityType = $entityTypes[$key];
 
-                $relation->get()->each(
-                    fn($item) => $item->delete()
-                );
+                foreach ($oldChildRecords[$key] as $oldItem) {
+                    $oldValues = $this->childAuditValues($key, $oldItem);
+
+                    $oldItem->delete();
+
+                    if ($shouldAudit) {
+                        $this->recordQuestionChange(
+                            question: $question,
+                            actor: $actor,
+                            action: 'deleted',
+                            entityType: $entityType,
+                            entityId: $oldItem->id,
+                            oldValues: $oldValues,
+                        );
+                    }
+                }
 
                 foreach ($collections[$key] as $item) {
-                    $relation->create($item);
+                    $newItem = $relation->create($item);
+
+                    if ($shouldAudit) {
+                        $this->recordQuestionChange(
+                            question: $question,
+                            actor: $actor,
+                            action: 'created',
+                            entityType: $entityType,
+                            entityId: $newItem->id,
+                            newValues: $this->childAuditValues($key, $newItem),
+                        );
+                    }
+                }
+            }
+
+            if ($shouldAudit) {
+                $newQuestionValues = $this->questionAuditValues($question->refresh());
+
+                if ($oldQuestionValues !== $newQuestionValues) {
+                    $this->recordQuestionChange(
+                        question: $question,
+                        actor: $actor,
+                        action: 'updated',
+                        entityType: 'question',
+                        entityId: $question->id,
+                        oldValues: $oldQuestionValues,
+                        newValues: $newQuestionValues,
+                    );
                 }
             }
 
